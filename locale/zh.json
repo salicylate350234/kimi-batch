@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Kimi 批处理",
+    "description": "把 JSONL 批量任务提交到 Kimi Batch API，并可查询进度、下载结果或取消任务。模型固定为 kimi-k3.1-pro，密钥通过凭据引用读取。"
+  }
+}

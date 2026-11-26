@@ -1,0 +1,11 @@
+# Local Kimi batch artifacts written by the plugin at runtime.
+batch_*/
+*-requests.jsonl
+last-resubmit.json
+kimi-batch/
+
+# Tooling
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

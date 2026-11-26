@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Kimi batch jobs",
+    "description": "Submit JSONL batch jobs to the Kimi Batch API, poll them, download results, or cancel them. The model is fixed to kimi-k3.1-pro; the API key is read from a credential reference."
+  }
+}
