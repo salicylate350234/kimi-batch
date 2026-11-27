@@ -624,6 +624,9 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx, config) {
         const settings = config === null || config === undefined ? {} : config
+        // The client half is a separate plugin instance from the Host row, so it
+        // receives no row config: default to enabled and keep a kill switch.
+        const composerCommand = settings.composerCommand !== false
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
@@ -634,16 +637,15 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
-        // commandUi is activated by @deepseek-ai/dsh-client-ui-commands after
-        // its own dependencies settle, so read it through a deferred injection
-        // instead of ctx.get() at apply time. Off by default: enabling it is a
-        // separate, opt-in step while the menu integration is being verified.
-        if (settings.composerCommand === true && typeof ctx.inject === 'function') {
-          ctx.inject(['commandUi'], scope => {
+        // commandUi is published by @deepseek-ai/dsh-client-ui-commands after
+        // its own dependencies settle. Try the live service first and also wait
+        // for it through a deferred injection; the first success wins.
+        if (composerCommand) {
+          let registered = false
+          const registerCommand = (commandUi) => {
+            if (registered || commandUi === undefined || typeof commandUi.register !== 'function') return undefined
             try {
-              const commandUi = scope.commandUi
-              if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
-              return commandUi.register({
+              const dispose = commandUi.register({
                 name: 'kimi-batch',
                 label: () => 'Kimi 批任务',
                 description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
@@ -664,10 +666,16 @@ window.__ModuleLoader__.load({
                   },
                 },
               })
+              registered = true
+              return dispose
             } catch {
               return undefined
             }
-          })
+          }
+          if (typeof ctx.get === 'function') registerCommand(ctx.get('commandUi'))
+          if (!registered && typeof ctx.inject === 'function') {
+            ctx.inject(['commandUi'], scope => registerCommand(scope.commandUi))
+          }
         }
       },
     }
