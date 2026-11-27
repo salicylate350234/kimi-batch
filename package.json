@@ -1,6 +1,6 @@
 {
   "name": "dsh-kimi-batch",
-  "version": "0.4.0",
+  "version": "0.4.2",
   "private": false,
   "description": "Kimi Batch API for DeepSeek Harness: tools plus a sidebar panel (批处理任务) with a submit form, live status, and results. Model fixed to kimi-k3.1-pro.",
   "type": "module",

@@ -350,6 +350,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'kb-root' },
         h('style', null, STYLES),
+        h(BatchDialog),
         h('div', { className: 'kb-head' },
           h('h1', { className: 'kb-title' }, '批处理任务'),
           h('div', { className: 'kb-head-right' },
@@ -621,7 +622,8 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
-      apply(ctx) {
+      apply(ctx, config) {
+        const settings = config === null || config === undefined ? {} : config
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
@@ -632,31 +634,36 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'kimi-batch-dialog',
-        }, BatchDialog))
         // commandUi is activated by @deepseek-ai/dsh-client-ui-commands after
         // its own dependencies settle, so read it through a deferred injection
-        // instead of ctx.get() at apply time.
-        if (typeof ctx.inject === 'function') {
+        // instead of ctx.get() at apply time. Off by default: enabling it is a
+        // separate, opt-in step while the menu integration is being verified.
+        if (settings.composerCommand === true && typeof ctx.inject === 'function') {
           ctx.inject(['commandUi'], scope => {
-            const commandUi = scope.commandUi
-            if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
-            return commandUi.register({
-              name: 'kimi-batch',
-              label: () => 'Kimi 批任务',
-              description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
-              icon: Icon,
-              ui: {
-                kind: 'action',
-                run: session => {
-                  dialog.sessionId = String(session?.sessionId ?? session?.id ?? '')
-                  dialog.open = true
-                  emitDialog()
+            try {
+              const commandUi = scope.commandUi
+              if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
+              return commandUi.register({
+                name: 'kimi-batch',
+                label: () => 'Kimi 批任务',
+                description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
+                ui: {
+                  kind: 'action',
+                  run: session => {
+                    dialog.sessionId = String(session?.sessionId ?? session?.id ?? '')
+                    dialog.open = true
+                    emitDialog()
+                    try {
+                      ctx.layout?.selectPanel?.(PANEL_ID)
+                    } catch {
+                      // Opening the panel is a convenience; the dialog still opens.
+                    }
+                  },
                 },
-              },
-            })
+              })
+            } catch {
+              return undefined
+            }
           })
         }
       },
