@@ -117,6 +117,7 @@ process.env.MOONSHOT_API_KEY = API_KEY
 const tools = new Map()
 const ctx = {
   get: () => undefined,
+  effect: (factory) => factory(),
   tools: { register: (definition) => { tools.set(definition.name, definition) } },
   workingDirectory: { ensure: async () => workspace },
 }

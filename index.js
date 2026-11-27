@@ -254,7 +254,7 @@ function resultRows(text) {
  * @param {{ request: (options: object) => Promise<any> }} client - Batch API client.
  * @returns {void}
  */
-function registerApi(ctx, client, cfg) {
+function registerApi(ctx, client, cfg, hooks = {}) {
   const webServer = ctx.get('webServer')
   if (webServer === undefined || typeof webServer.register !== 'function') return
   const keyRef = cfg.apiKeyEnv
@@ -337,6 +337,36 @@ function registerApi(ctx, client, cfg) {
         } catch (error) {
           sendJson(res, 200, { ok: false, latencyMs: Date.now() - started, error: error?.message ?? String(error) })
         }
+        return
+      }
+      if (route === '/send' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        const sessionId = String(body.sessionId ?? '').trim()
+        if (sessionId === '') throw new Error('缺少会话 id，无法把请求交给模型')
+        const prompts = Array.isArray(body.prompts)
+          ? body.prompts.map(value => String(value)).filter(value => value.trim() !== '')
+          : []
+        if (prompts.length === 0) throw new Error('请至少输入一条提示词')
+        const model = typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : MODEL
+        const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : 'max'
+        const maxTokens = Number(body.max_completion_tokens)
+        const completionWindow = typeof body.completion_window === 'string' ? body.completion_window : '24h'
+        const instruction = [
+          '[KIMI BATCH] 用户通过「Kimi 批任务」弹窗提交了一批请求，请用 kimi_batch_submit 发送。',
+          `模型：${model}；思考强度：${effort}；`
+          + `最大输出token：${Number.isFinite(maxTokens) && maxTokens > 0 ? Math.trunc(maxTokens) : '不设置'}；`
+          + `截止时间：${completionWindow}。`,
+          `共 ${prompts.length} 条提示词：`,
+          ...prompts.map((prompt, index) => `${index + 1}. ${prompt}`),
+          '调用 kimi_batch_submit 时把这些提示词逐条放进 requests（每条 { prompt }），'
+          + '并带上同样的 model / reasoning_effort / max_completion_tokens / completion_window。',
+          '提交后只回报 batch id 和条数，不要等待完成——任务结束时会自动收到通知。',
+        ].join('\n')
+        const armed = typeof hooks.scheduleOnce === 'function'
+          ? await hooks.scheduleOnce(sessionId, 'Kimi 批任务提交', instruction)
+          : false
+        if (!armed) throw new Error('当前配置没有可用的定时投递服务，无法把请求交给模型')
+        sendJson(res, 200, { scheduled: true, prompts: prompts.length })
         return
       }
       if (route === '/state' && req.method === 'GET') {
@@ -449,7 +479,151 @@ export function apply(ctx, config = {}) {
       : DEFAULT_BASE_URL,
   }
   const client = createClient(ctx, cfg)
-  registerApi(ctx, client, cfg)
+
+  /** Batches waiting for a completion wake, keyed by batch id. */
+  const wakeQueue = new Map()
+  let wakeTimer = null
+
+  /**
+   * Deliver one instruction to a session through the schedule service, which is
+   * the supported way to wake an idle agent with a user-role message.
+   * @param {string} sessionId - destination session.
+   * @param {string} title - task title.
+   * @param {string} prompt - instruction delivered to the model.
+   * @returns {Promise<boolean>} whether the task was armed.
+   */
+  async function scheduleOnce(sessionId, title, prompt) {
+    const schedule = ctx.get('schedule')
+    if (schedule === undefined || typeof schedule.create !== 'function') return false
+    try {
+      await schedule.create({
+        title,
+        prompt,
+        timing: { kind: 'after', after_seconds: 1 },
+        target: { kind: 'session', sessionId },
+      }, sessionId)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Wake every tracked session whose batch reached a terminal status. */
+  async function flushWakeQueue() {
+    for (const [batchId, sessionId] of [...wakeQueue]) {
+      let batch
+      try {
+        batch = mapBatch(await client.request({ apiPath: `/batches/${encodeURIComponent(batchId)}` }))
+      } catch {
+        continue
+      }
+      if (!isTerminal(batch.status)) continue
+      wakeQueue.delete(batchId)
+      await scheduleOnce(
+        sessionId,
+        `Kimi 批任务 ${batch.status}`,
+        `[KIMI BATCH] 批任务 ${batchId} 已结束：状态 ${batch.status}，`
+        + `${batch.completed}/${batch.total} 完成${batch.failed > 0 ? `，失败 ${batch.failed}` : ''}。\n`
+        + `请调用 kimi_batch_fetch({ batchId: "${batchId}" }) 取回结果，并用中文给出简明结论。`,
+      )
+    }
+    if (wakeQueue.size === 0 && wakeTimer !== null) {
+      clearInterval(wakeTimer)
+      wakeTimer = null
+    }
+  }
+
+  /**
+   * Register the wait for one batch as a background job. When it settles the
+   * shipped job controller delivers an in-session completion notice, which
+   * wakes the owning model without polling or a scheduled reminder.
+   * @param {string} sessionId - owning session.
+   * @param {string} batchId - batch to watch.
+   * @returns {boolean} whether the job was registered.
+   */
+  function startBatchJob(sessionId, batchId) {
+    const jobs = ctx.get('jobs')
+    if (jobs === undefined || typeof jobs.start !== 'function') return false
+    try {
+      jobs.start({
+        kind: 'kimi',
+        label: `Kimi 批任务 ${batchId}`,
+        owner: sessionId,
+        run: (job) => {
+          let settled = false
+          /** @type {(outcome: Record<string, unknown>) => void} */
+          let resolveDone = () => {}
+          const done = new Promise(resolve => { resolveDone = resolve })
+          const finish = (outcome) => {
+            if (settled) return
+            settled = true
+            resolveDone(outcome)
+          }
+          void (async () => {
+            try {
+              for (;;) {
+                let batch
+                try {
+                  batch = mapBatch(await client.request({ apiPath: `/batches/${encodeURIComponent(batchId)}` }))
+                } catch {
+                  await new Promise(resolve => setTimeout(resolve, 20000))
+                  continue
+                }
+                job.updateProgress(`${batch.status} ${batch.completed}/${batch.total}`)
+                if (isTerminal(batch.status)) {
+                  job.append(`批任务 ${batchId} 已 ${batch.status}：${batch.completed}/${batch.total} 完成`
+                    + `${batch.failed > 0 ? `，失败 ${batch.failed}` : ''}。请用 kimi_batch_fetch 取回并汇总。\n`)
+                  finish({
+                    status: 'completed',
+                    result: `批任务 ${batchId} 已 ${batch.status}：${batch.completed}/${batch.total} 完成`
+                      + `${batch.failed > 0 ? `，失败 ${batch.failed}` : ''}。请用 kimi_batch_fetch({ batchId: "${batchId}" }) 取回并汇总。`,
+                  })
+                  return
+                }
+                await new Promise(resolve => setTimeout(resolve, 15000))
+              }
+            } catch (error) {
+              finish({ status: 'failed', detail: error?.message ?? String(error) })
+            }
+          })()
+          return {
+            cancel: (reason) => finish({ status: 'killed', detail: reason ?? 'cancelled by the user' }),
+            done,
+          }
+        },
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Remember that a batch belongs to a session, so its completion wakes it.
+   * Prefers a background job; falls back to a scheduled reminder when the
+   * composition provides no job controller.
+   * @param {string} batchId - created batch.
+   * @param {string} sessionId - owning session, when known.
+   */
+  function trackBatch(batchId, sessionId) {
+    if (typeof batchId !== 'string' || batchId === '') return
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (startBatchJob(sessionId, batchId)) return
+    wakeQueue.set(batchId, sessionId)
+    if (wakeTimer === null) {
+      wakeTimer = setInterval(() => { void flushWakeQueue() }, 30000)
+      wakeTimer.unref?.()
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      if (wakeTimer !== null) clearInterval(wakeTimer)
+      wakeTimer = null
+    })
+  }
+
+  registerApi(ctx, client, cfg, { scheduleOnce })
 
   ctx.tools.register({
     name: 'kimi_batch_submit',
@@ -575,6 +749,7 @@ export function apply(ctx, config = {}) {
       })
       const batchId = typeof batch?.id === 'string' ? batch.id : ''
       if (batchId === '') throw new Error('Kimi batch creation returned no batch id')
+      trackBatch(batchId, exec.agent?.session?.id)
 
       return {
         batchId,

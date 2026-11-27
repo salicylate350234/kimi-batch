@@ -65,6 +65,10 @@ window.__ModuleLoader__.load({
       .kb-muted { opacity: .6; font-size: 12px; }
       .kb-item { border: 1px solid rgba(128,128,128,.18); border-radius: 8px; padding: 10px; }
       .kb-item pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 260px; overflow: auto; }
+      .kb-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 24px; }
+      .kb-dialog { width: min(640px, 100%); max-height: 86vh; overflow: auto; background: Canvas; color: CanvasText; border: 1px solid rgba(128,128,128,.35); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 18px 48px rgba(0,0,0,.45); }
+      .kb-dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
+      .kb-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
       @keyframes kb-bounce { 0%,80%,100% { transform: translateY(0) } 40% { transform: translateY(-5px) } }
     `
 
@@ -487,6 +491,134 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---- 加号菜单里的「Kimi 批任务」弹窗 -------------------------------------
+    const dialog = { open: false, sessionId: '' }
+    const dialogListeners = new Set()
+    function emitDialog() {
+      for (const listener of dialogListeners) listener()
+    }
+
+    function BatchDialog() {
+      const [, force] = React.useReducer(value => value + 1, 0)
+      const [prompts, setPrompts] = React.useState('')
+      const [model, setModel] = React.useState('kimi-k3.1-pro')
+      const [models, setModels] = React.useState(['kimi-k3.1-pro'])
+      const [effort, setEffort] = React.useState('max')
+      const [maxTokens, setMaxTokens] = React.useState('64000')
+      const [window, setWindowSize] = React.useState('24h')
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+
+      React.useEffect(() => {
+        dialogListeners.add(force)
+        return () => { dialogListeners.delete(force) }
+      }, [force])
+
+      React.useEffect(() => {
+        if (!dialog.open) return undefined
+        let live = true
+        void call('/models')
+          .then(value => {
+            if (!live) return
+            const listed = Array.isArray(value.models) && value.models.length > 0
+              ? value.models
+              : [value.default ?? 'kimi-k3.1-pro']
+            const offered = listed.filter(id => !id.includes('highspeed'))
+            const options = offered.length > 0 ? offered : listed
+            setModels(options)
+            setModel(current => (options.includes(current) ? current : options[0]))
+          })
+          .catch(() => {})
+        return () => { live = false }
+      }, [])
+
+      if (!dialog.open) return null
+
+      function close() {
+        if (busy) return
+        dialog.open = false
+        emitDialog()
+      }
+
+      async function send() {
+        const lines = prompts.split('\n').map(line => line.trim()).filter(line => line !== '')
+        if (lines.length === 0) {
+          setError('请至少输入一行提示词')
+          return
+        }
+        setBusy(true)
+        setError('')
+        try {
+          await call('/send', {
+            sessionId: dialog.sessionId,
+            prompts: lines,
+            model,
+            reasoning_effort: effort,
+            max_completion_tokens: Number(maxTokens) > 0 ? Number(maxTokens) : undefined,
+            completion_window: window,
+          })
+          setPrompts('')
+          dialog.open = false
+          emitDialog()
+        } catch (failure) {
+          setError(failure?.message ?? String(failure))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'kb-backdrop', onMouseDown: event => { if (event.target === event.currentTarget) close() } },
+        h('style', null, STYLES),
+        h('div', { className: 'kb-dialog', role: 'dialog', 'aria-modal': 'true' },
+          h('h2', null, 'Kimi 批任务'),
+          h('div', { className: 'kb-muted' }, '确认后由模型通过 agent 提交；任务结束时会自动唤醒本会话汇总结果。'),
+          h('div', { className: 'kb-field' },
+            h('label', null, '提示词（每行一条 = 一个请求）'),
+            h('textarea', {
+              className: 'kb-area',
+              value: prompts,
+              placeholder: '第一行的提示词\n第二行的提示词',
+              onChange: event => setPrompts(event.target.value),
+            })),
+          h('div', { className: 'kb-row' },
+            h('div', { className: 'kb-field', style: { flex: 1 } },
+              h('label', null, '模型'),
+              h('select', { className: 'kb-select', value: model, onChange: event => setModel(event.target.value) },
+                models.map(id => h('option', { key: id, value: id }, id)))),
+            h('div', { className: 'kb-field', style: { flex: 1 } },
+              h('label', null, '思考强度'),
+              h('select', {
+                className: 'kb-select',
+                value: effort,
+                disabled: !model.startsWith('kimi-k3'),
+                onChange: event => setEffort(event.target.value),
+              },
+              h('option', { value: 'low' }, 'low'), h('option', { value: 'high' }, 'high'), h('option', { value: 'max' }, 'max')))),
+          h('div', { className: 'kb-row' },
+            h('div', { className: 'kb-field', style: { flex: 1 } },
+              h('label', null, '最大输出token'),
+              h('div', { className: 'kb-row', style: { gap: 6 } },
+                h('input', {
+                  className: 'kb-input',
+                  style: { flex: 1, minWidth: 0 },
+                  value: maxTokens,
+                  onChange: event => setMaxTokens(event.target.value),
+                }),
+                h('button', {
+                  className: 'kb-btn kb-btn-sm',
+                  title: '设为 1048576（K3 系列上限）',
+                  onClick: () => setMaxTokens('1048576'),
+                }, '最大'))),
+            h('div', { className: 'kb-field', style: { flex: 1 } },
+              h('label', null, '截止时间'),
+              h('select', { className: 'kb-select', value: window, onChange: event => setWindowSize(event.target.value) },
+                h('option', { value: '24h' }, '24 小时内'), h('option', { value: '3d' }, '3 天内'), h('option', { value: '7d' }, '7 天内')))),
+          error !== '' ? h('div', { className: 'kb-err' }, error) : null,
+          h('div', { className: 'kb-dialog-actions' },
+            h('button', { className: 'kb-btn kb-btn-sm', disabled: busy, onClick: close }, '取消'),
+            h('button', { className: 'kb-btn', disabled: busy, onClick: send }, busy ? '提交中…' : '交给模型发送'))))
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -500,6 +632,28 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'kimi-batch-dialog',
+        }, BatchDialog))
+        x(ctx.get('commandUi'))
+        function x(commandUi) {
+          if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
+          return commandUi.register({
+            name: 'kimi-batch',
+            label: () => 'Kimi 批任务',
+            description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
+            icon: Icon,
+            ui: {
+              kind: 'action',
+              run: session => {
+                dialog.sessionId = String(session?.sessionId ?? session?.id ?? session?.session?.id ?? '')
+                dialog.open = true
+                emitDialog()
+              },
+            },
+          })
+        }
       },
     }
   },
