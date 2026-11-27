@@ -636,22 +636,27 @@ window.__ModuleLoader__.load({
           name: 'shell.overlay',
           id: 'kimi-batch-dialog',
         }, BatchDialog))
-        x(ctx.get('commandUi'))
-        function x(commandUi) {
-          if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
-          return commandUi.register({
-            name: 'kimi-batch',
-            label: () => 'Kimi 批任务',
-            description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
-            icon: Icon,
-            ui: {
-              kind: 'action',
-              run: session => {
-                dialog.sessionId = String(session?.sessionId ?? session?.id ?? session?.session?.id ?? '')
-                dialog.open = true
-                emitDialog()
+        // commandUi is activated by @deepseek-ai/dsh-client-ui-commands after
+        // its own dependencies settle, so read it through a deferred injection
+        // instead of ctx.get() at apply time.
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['commandUi'], scope => {
+            const commandUi = scope.commandUi
+            if (commandUi === undefined || typeof commandUi.register !== 'function') return undefined
+            return commandUi.register({
+              name: 'kimi-batch',
+              label: () => 'Kimi 批任务',
+              description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
+              icon: Icon,
+              ui: {
+                kind: 'action',
+                run: session => {
+                  dialog.sessionId = String(session?.sessionId ?? session?.id ?? '')
+                  dialog.open = true
+                  emitDialog()
+                },
               },
-            },
+            })
           })
         }
       },
