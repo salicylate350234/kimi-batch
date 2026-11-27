@@ -67,6 +67,12 @@ assert.equal(contribution.name, 'kimi-batch')
 assert.equal(contribution.ui.kind, 'action')
 assert.equal(typeof contribution.ui.run, 'function')
 assert.equal(contribution.icon, undefined)
+// CommandContribution.available is required: the menu calls it per candidate
+// pass, and omitting it fails the entire + / menu at runtime.
+assert.equal(typeof contribution.available, 'function')
+assert.equal(contribution.available({ sessionId: 'session-1' }), true)
+assert.equal(typeof contribution.label, 'function')
+assert.equal(typeof contribution.description, 'function')
 
 // Running the action must not throw, whatever shape the session arrives in.
 contribution.ui.run({ sessionId: 'session-1' })

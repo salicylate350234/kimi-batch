@@ -647,6 +647,9 @@ window.__ModuleLoader__.load({
                 name: 'kimi-batch',
                 label: () => 'Kimi 批任务',
                 description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
+                // Required by CommandContribution: the menu calls it on every
+                // candidate pass, and a missing member fails the whole menu.
+                available: () => true,
                 ui: {
                   kind: 'action',
                   run: session => {

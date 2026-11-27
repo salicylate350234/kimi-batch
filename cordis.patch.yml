@@ -7,6 +7,5 @@
       config:
         apiKeyEnv: MOONSHOT_API_KEY
         baseURL: https://api.moonshot.cn/v1
-        # Registers the "Kimi 批任务" row in the composer's + / menu. Off until
-        # the menu integration is verified in the running client.
-        composerCommand: false
+        # Registers the "Kimi 批任务" row in the composer's + / menu.
+        composerCommand: true
