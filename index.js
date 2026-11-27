@@ -366,6 +366,39 @@ function registerApi(ctx, client, cfg, hooks = {}) {
         }
         return
       }
+      if (route === '/params') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, {
+            model: hooks.commandParams?.model ?? MODEL,
+            reasoning_effort: hooks.commandParams?.effort ?? 'max',
+            max_completion_tokens: hooks.commandParams?.tokens ?? 0,
+            completion_window: hooks.commandParams?.window ?? '24h',
+          })
+          return
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const stored = hooks.commandParams
+          if (stored === undefined) throw new Error('参数存储不可用')
+          if (typeof body.model === 'string' && body.model.trim() !== '') stored.model = body.model.trim()
+          if (typeof body.reasoning_effort === 'string' && ['low', 'high', 'max'].includes(body.reasoning_effort)) {
+            stored.effort = body.reasoning_effort
+          }
+          const tokens = Number(body.max_completion_tokens)
+          stored.tokens = Number.isFinite(tokens) && tokens > 0 ? Math.trunc(tokens) : undefined
+          if (typeof body.completion_window === 'string' && COMPLETION_WINDOWS.includes(body.completion_window)) {
+            stored.window = body.completion_window
+          }
+          sendJson(res, 200, {
+            saved: true,
+            model: stored.model,
+            reasoning_effort: stored.effort,
+            max_completion_tokens: stored.tokens ?? 0,
+            completion_window: stored.window,
+          })
+          return
+        }
+      }
       if (route === '/send' && req.method === 'POST') {
         const body = await readJsonBody(req)
         const sessionId = String(body.sessionId ?? '').trim()
@@ -644,7 +677,10 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  registerApi(ctx, client, cfg, { scheduleOnce })
+  /** Parameters saved from the dialog; `/kimi` lines without flags use them. */
+  const commandParams = { model: MODEL, effort: 'max', tokens: undefined, window: '24h' }
+
+  registerApi(ctx, client, cfg, { scheduleOnce, commandParams })
 
   if (ctx.commands !== undefined && typeof ctx.commands.register === 'function') {
     ctx.commands.register({
@@ -657,6 +693,13 @@ export function apply(ctx, config = {}) {
           return { kind: 'error', text: '当前会话不可用，无法把任务交给模型' }
         }
         const parsed = parseKimiInput(rawInput)
+        if (parsed.model === MODEL && parsed.effort === 'max' && parsed.tokens === undefined && parsed.window === '24h') {
+          // No flags on the line: fall back to the parameters saved from the dialog.
+          parsed.model = commandParams.model
+          parsed.effort = commandParams.effort
+          parsed.tokens = commandParams.tokens
+          parsed.window = commandParams.window
+        }
         const instruction = [
           '[KIMI BATCH] 用户通过 /kimi 命令提出了批任务需求，提示词由你根据对话上下文和这条需求撰写。',
           parsed.requirement === '' ? '用户需求：未填写，请按当前对话上下文自行判断。' : `用户需求：${parsed.requirement}`,

@@ -507,6 +507,7 @@ window.__ModuleLoader__.load({
       const [window, setWindowSize] = React.useState('24h')
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
+      const [saved, setSaved] = React.useState('')
 
       React.useEffect(() => {
         dialogListeners.add(force)
@@ -543,15 +544,13 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         try {
-          await call('/send', {
-            sessionId: dialog.sessionId,
+          await call('/params', {
             model,
             reasoning_effort: effort,
             max_completion_tokens: Number(maxTokens) > 0 ? Number(maxTokens) : undefined,
             completion_window: window,
           })
-          dialog.open = false
-          emitDialog()
+          setSaved('已保存。接着在输入框敲 /kimi 你的需求，回车后模型才会提交。')
         } catch (failure) {
           setError(failure?.message ?? String(failure))
         } finally {
@@ -563,7 +562,7 @@ window.__ModuleLoader__.load({
         h('style', null, STYLES),
         h('div', { className: 'kb-dialog', role: 'dialog', 'aria-modal': 'true' },
           h('h2', null, 'Kimi 批任务'),
-          h('div', { className: 'kb-muted' }, '只设定参数；具体提交哪些请求由模型根据当前对话上下文自己撰写。任务结束时会自动唤醒本会话汇总结果。'),
+          h('div', { className: 'kb-muted' }, '这里只保存参数，不会发送。保存后在输入框敲 /kimi 你的需求，回车交给模型；模型据此生成请求，任务结束会自动唤醒本会话汇总。'),
           h('div', { className: 'kb-row' },
             h('div', { className: 'kb-field', style: { flex: 1 } },
               h('label', null, '模型'),
@@ -598,9 +597,10 @@ window.__ModuleLoader__.load({
               h('select', { className: 'kb-select', value: window, onChange: event => setWindowSize(event.target.value) },
                 h('option', { value: '24h' }, '24 小时内'), h('option', { value: '3d' }, '3 天内'), h('option', { value: '7d' }, '7 天内')))),
           error !== '' ? h('div', { className: 'kb-err' }, error) : null,
+          saved !== '' ? h('div', { className: 'kb-muted' }, saved) : null,
           h('div', { className: 'kb-dialog-actions' },
-            h('button', { className: 'kb-btn kb-btn-sm', disabled: busy, onClick: close }, '取消'),
-            h('button', { className: 'kb-btn', disabled: busy, onClick: send }, busy ? '提交中…' : '交给模型发送'))))
+            h('button', { className: 'kb-btn kb-btn-sm', disabled: busy, onClick: close }, '关闭'),
+            h('button', { className: 'kb-btn', disabled: busy, onClick: send }, busy ? '保存中…' : '保存参数'))))
     }
 
     return {
@@ -620,8 +620,40 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
-        // The + menu row comes from the Host command `kimi`: picking it inserts
-        // `/kimi ` and waits for the user's own requirement instead of firing.
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'kimi-batch-dialog',
+        }, BatchDialog))
+
+        // The + menu carries two rows: this client action saves parameters, and
+        // the Host command `/kimi` inserts a claim for the user's requirement.
+        let commandRegistered = false
+        const registerCommand = (commandUi) => {
+          if (commandRegistered || commandUi === undefined || typeof commandUi.register !== 'function') return undefined
+          try {
+            const dispose = commandUi.register({
+              name: 'kimi-params',
+              label: () => 'Kimi 批任务参数',
+              description: () => '设置模型 / 思考强度 / 输出上限 / 截止时间；保存后用 /kimi 写需求',
+              available: () => true,
+              ui: {
+                kind: 'action',
+                run: () => {
+                  dialog.open = true
+                  emitDialog()
+                },
+              },
+            })
+            commandRegistered = true
+            return dispose
+          } catch {
+            return undefined
+          }
+        }
+        if (typeof ctx.get === 'function') registerCommand(ctx.get('commandUi'))
+        if (!commandRegistered && typeof ctx.inject === 'function') {
+          ctx.inject(['commandUi'], scope => registerCommand(scope.commandUi))
+        }
       },
     }
   },
