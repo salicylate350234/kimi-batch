@@ -343,30 +343,24 @@ function registerApi(ctx, client, cfg, hooks = {}) {
         const body = await readJsonBody(req)
         const sessionId = String(body.sessionId ?? '').trim()
         if (sessionId === '') throw new Error('缺少会话 id，无法把请求交给模型')
-        const prompts = Array.isArray(body.prompts)
-          ? body.prompts.map(value => String(value)).filter(value => value.trim() !== '')
-          : []
-        if (prompts.length === 0) throw new Error('请至少输入一条提示词')
         const model = typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : MODEL
         const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : 'max'
         const maxTokens = Number(body.max_completion_tokens)
         const completionWindow = typeof body.completion_window === 'string' ? body.completion_window : '24h'
         const instruction = [
-          '[KIMI BATCH] 用户通过「Kimi 批任务」弹窗提交了一批请求，请用 kimi_batch_submit 发送。',
+          '[KIMI BATCH] 用户通过「Kimi 批任务」弹窗设定了本次批任务的参数；提示词由你根据当前对话上下文自己撰写。',
           `模型：${model}；思考强度：${effort}；`
           + `最大输出token：${Number.isFinite(maxTokens) && maxTokens > 0 ? Math.trunc(maxTokens) : '不设置'}；`
           + `截止时间：${completionWindow}。`,
-          `共 ${prompts.length} 条提示词：`,
-          ...prompts.map((prompt, index) => `${index + 1}. ${prompt}`),
-          '调用 kimi_batch_submit 时把这些提示词逐条放进 requests（每条 { prompt }），'
-          + '并带上同样的 model / reasoning_effort / max_completion_tokens / completion_window。',
+          '请据此调用 kimi_batch_submit：requests 由你决定，并带上同样的 model / reasoning_effort / '
+          + 'max_completion_tokens / completion_window。一个批次只能用一个模型。',
           '提交后只回报 batch id 和条数，不要等待完成——任务结束时会自动收到通知。',
         ].join('\n')
         const armed = typeof hooks.scheduleOnce === 'function'
           ? await hooks.scheduleOnce(sessionId, 'Kimi 批任务提交', instruction)
           : false
         if (!armed) throw new Error('当前配置没有可用的定时投递服务，无法把请求交给模型')
-        sendJson(res, 200, { scheduled: true, prompts: prompts.length })
+        sendJson(res, 200, { scheduled: true })
         return
       }
       if (route === '/state' && req.method === 'GET') {

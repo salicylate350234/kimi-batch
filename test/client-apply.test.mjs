@@ -73,7 +73,7 @@ function mount(options = {}) {
 // 1. Default: panel slots plus one command contribution.
 {
   const mounted = mount()
-  assert.deepEqual(mounted.registered.sort(), ['main', 'sidebar.panellist'])
+  assert.deepEqual(mounted.registered.sort(), ['main', 'shell.overlay', 'sidebar.panellist'])
   assert.deepEqual(mounted.injected, [['commandUi']])
   assert.equal(mounted.contributions.length, 1)
 
@@ -106,7 +106,7 @@ function mount(options = {}) {
   const mounted = mount({ composerCommand: false })
   assert.equal(mounted.contributions.length, 0)
   assert.deepEqual(mounted.injected, [])
-  assert.deepEqual(mounted.registered.sort(), ['main', 'sidebar.panellist'])
+  assert.deepEqual(mounted.registered.sort(), ['main', 'shell.overlay', 'sidebar.panellist'])
 }
 
 console.log('client-apply ok')

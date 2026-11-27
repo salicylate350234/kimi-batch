@@ -350,7 +350,6 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'kb-root' },
         h('style', null, STYLES),
-        h(BatchDialog),
         h('div', { className: 'kb-head' },
           h('h1', { className: 'kb-title' }, '批处理任务'),
           h('div', { className: 'kb-head-right' },
@@ -501,7 +500,6 @@ window.__ModuleLoader__.load({
 
     function BatchDialog() {
       const [, force] = React.useReducer(value => value + 1, 0)
-      const [prompts, setPrompts] = React.useState('')
       const [model, setModel] = React.useState('kimi-k3.1-pro')
       const [models, setModels] = React.useState(['kimi-k3.1-pro'])
       const [effort, setEffort] = React.useState('max')
@@ -542,23 +540,16 @@ window.__ModuleLoader__.load({
       }
 
       async function send() {
-        const lines = prompts.split('\n').map(line => line.trim()).filter(line => line !== '')
-        if (lines.length === 0) {
-          setError('请至少输入一行提示词')
-          return
-        }
         setBusy(true)
         setError('')
         try {
           await call('/send', {
             sessionId: dialog.sessionId,
-            prompts: lines,
             model,
             reasoning_effort: effort,
             max_completion_tokens: Number(maxTokens) > 0 ? Number(maxTokens) : undefined,
             completion_window: window,
           })
-          setPrompts('')
           dialog.open = false
           emitDialog()
         } catch (failure) {
@@ -572,15 +563,7 @@ window.__ModuleLoader__.load({
         h('style', null, STYLES),
         h('div', { className: 'kb-dialog', role: 'dialog', 'aria-modal': 'true' },
           h('h2', null, 'Kimi 批任务'),
-          h('div', { className: 'kb-muted' }, '确认后由模型通过 agent 提交；任务结束时会自动唤醒本会话汇总结果。'),
-          h('div', { className: 'kb-field' },
-            h('label', null, '提示词（每行一条 = 一个请求）'),
-            h('textarea', {
-              className: 'kb-area',
-              value: prompts,
-              placeholder: '第一行的提示词\n第二行的提示词',
-              onChange: event => setPrompts(event.target.value),
-            })),
+          h('div', { className: 'kb-muted' }, '只设定参数；具体提交哪些请求由模型根据当前对话上下文自己撰写。任务结束时会自动唤醒本会话汇总结果。'),
           h('div', { className: 'kb-row' },
             h('div', { className: 'kb-field', style: { flex: 1 } },
               h('label', null, '模型'),
@@ -637,6 +620,11 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
+        // Root-level overlay so the dialog renders wherever the user is.
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'kimi-batch-dialog',
+        }, BatchDialog))
         // commandUi is published by @deepseek-ai/dsh-client-ui-commands after
         // its own dependencies settle. Try the live service first and also wait
         // for it through a deferred injection; the first success wins.
