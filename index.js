@@ -32,7 +32,7 @@ import {
 export const name = 'kimi-batch'
 
 /** Services this plugin registers against. */
-export const inject = ['tools', 'workingDirectory', 'credentials']
+export const inject = ['tools', 'workingDirectory', 'credentials', 'commands']
 
 /** Endpoint used when the profile sets none. */
 const DEFAULT_BASE_URL = 'https://api.moonshot.cn/v1'
@@ -244,6 +244,33 @@ function resultRows(text) {
     })
   }
   return rows
+}
+
+/**
+ * Parse a `/kimi` command line: leading `--model=`, `--effort=`, `--tokens=`,
+ * `--window=` flags (in any order) plus the free-form requirement.
+ * @param {unknown} input - the command's raw input.
+ * @returns {{ model: string, effort: string, tokens: number | undefined, window: string, requirement: string }}
+ *   the parameters plus the requirement text.
+ */
+function parseKimiInput(input) {
+  const parsed = { model: MODEL, effort: 'max', tokens: undefined, window: '24h', requirement: '' }
+  const words = String(input ?? '').trim().split(/\s+/).filter(word => word !== '')
+  const rest = []
+  for (const word of words) {
+    const match = /^--(model|effort|tokens|window)=(.+)$/.exec(word)
+    if (match === null) {
+      rest.push(word)
+      continue
+    }
+    const [, key, value] = match
+    if (key === 'model') parsed.model = value
+    if (key === 'effort' && ['low', 'high', 'max'].includes(value)) parsed.effort = value
+    if (key === 'tokens' && Number(value) > 0) parsed.tokens = Math.trunc(Number(value))
+    if (key === 'window' && COMPLETION_WINDOWS.includes(value)) parsed.window = value
+  }
+  parsed.requirement = rest.join(' ').trim()
+  return parsed
 }
 
 /**
@@ -618,6 +645,36 @@ export function apply(ctx, config = {}) {
   }
 
   registerApi(ctx, client, cfg, { scheduleOnce })
+
+  if (ctx.commands !== undefined && typeof ctx.commands.register === 'function') {
+    ctx.commands.register({
+      name: 'kimi',
+      description: '提交 Kimi 批任务：写清你要做什么，模型据此生成请求',
+      input: { hint: '<要做什么>' },
+      handler: async ({ agent, rawInput }) => {
+        const sessionId = agent?.session?.id
+        if (typeof sessionId !== 'string' || sessionId === '') {
+          return { kind: 'error', text: '当前会话不可用，无法把任务交给模型' }
+        }
+        const parsed = parseKimiInput(rawInput)
+        const instruction = [
+          '[KIMI BATCH] 用户通过 /kimi 命令提出了批任务需求，提示词由你根据对话上下文和这条需求撰写。',
+          parsed.requirement === '' ? '用户需求：未填写，请按当前对话上下文自行判断。' : `用户需求：${parsed.requirement}`,
+          `参数（用户设定，不要改）：模型 ${parsed.model}；思考强度 ${parsed.effort}；`
+          + `最大输出token ${parsed.tokens ?? '不设置'}；截止时间 ${parsed.window}。`,
+          '请据此调用 kimi_batch_submit：requests 由你决定，并带上同样的 model / reasoning_effort / '
+          + 'max_completion_tokens / completion_window。一个批次只能用一个模型。',
+          '提交后只回报 batch id 和条数，不要等待完成——任务结束时会自动收到通知。',
+        ].join('\n')
+        const armed = await scheduleOnce(sessionId, 'Kimi 批任务提交', instruction)
+        if (!armed) return { kind: 'error', text: '没有可用的定时投递服务，无法把请求交给模型' }
+        return {
+          kind: 'success',
+          text: `已交给模型：${parsed.model} · 思考 ${parsed.effort} · 输出 ${parsed.tokens ?? '默认'} · ${parsed.window}`,
+        }
+      },
+    })
+  }
 
   ctx.tools.register({
     name: 'kimi_batch_submit',

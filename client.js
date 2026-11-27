@@ -620,51 +620,8 @@ window.__ModuleLoader__.load({
           order: 30,
           label: '批处理任务',
         }, Icon))
-        // Root-level overlay so the dialog renders wherever the user is.
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'kimi-batch-dialog',
-        }, BatchDialog))
-        // commandUi is published by @deepseek-ai/dsh-client-ui-commands after
-        // its own dependencies settle. Try the live service first and also wait
-        // for it through a deferred injection; the first success wins.
-        if (composerCommand) {
-          let registered = false
-          const registerCommand = (commandUi) => {
-            if (registered || commandUi === undefined || typeof commandUi.register !== 'function') return undefined
-            try {
-              const dispose = commandUi.register({
-                name: 'kimi-batch',
-                label: () => 'Kimi 批任务',
-                description: () => '批量提交到 Kimi Batch API，完成后自动唤醒模型',
-                // Required by CommandContribution: the menu calls it on every
-                // candidate pass, and a missing member fails the whole menu.
-                available: () => true,
-                ui: {
-                  kind: 'action',
-                  run: session => {
-                    dialog.sessionId = String(session?.sessionId ?? session?.id ?? '')
-                    dialog.open = true
-                    emitDialog()
-                    try {
-                      ctx.layout?.selectPanel?.(PANEL_ID)
-                    } catch {
-                      // Opening the panel is a convenience; the dialog still opens.
-                    }
-                  },
-                },
-              })
-              registered = true
-              return dispose
-            } catch {
-              return undefined
-            }
-          }
-          if (typeof ctx.get === 'function') registerCommand(ctx.get('commandUi'))
-          if (!registered && typeof ctx.inject === 'function') {
-            ctx.inject(['commandUi'], scope => registerCommand(scope.commandUi))
-          }
-        }
+        // The + menu row comes from the Host command `kimi`: picking it inserts
+        // `/kimi ` and waits for the user's own requirement instead of firing.
       },
     }
   },
