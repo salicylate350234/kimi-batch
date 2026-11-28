@@ -3,11 +3,15 @@
  *
  * Batch jobs are asynchronous file jobs, not streaming model calls, so this
  * plugin does not register a provider adapter: it registers tools an agent uses
- * to submit a JSONL job, poll it, download its results, or cancel it. The model
- * is fixed to `kimi-k3.1-pro`; batch pricing excludes the highspeed variants.
+ * to submit a JSONL job, poll it, download its results, or cancel it. One batch
+ * carries exactly one model (default `kimi-k3.1-pro`); batch pricing excludes
+ * the highspeed variants.
  *
  * The plugin imports nothing outside Node's standard library, so it loads from
  * the profile without resolving harness packages from its own directory.
+ * Optional collaborating services are looked up with `ctx.get`, so the plugin
+ * still loads in a composition that provides no command registry, credential
+ * store, web server, schedule, or job controller.
  *
  * @module dsh-kimi-batch
  */
@@ -31,11 +35,24 @@ import {
 /** Cordis plugin name. */
 export const name = 'kimi-batch'
 
-/** Services this plugin registers against. */
-export const inject = ['tools', 'workingDirectory', 'credentials', 'commands']
+/**
+ * Services this plugin cannot work without. Everything else — `credentials`,
+ * `commands`, `webServer`, `schedule`, `jobs` — is optional and resolved with
+ * `ctx.get(...)` at the point of use.
+ */
+export const inject = ['tools']
 
 /** Endpoint used when the profile sets none. */
 const DEFAULT_BASE_URL = 'https://api.moonshot.cn/v1'
+
+/** Workspace-relative directory that receives the JSONL this plugin writes. */
+const OUTPUT_DIR = path.join('.dsh', 'kimi-batch')
+
+/** Model ids the Batch API accepts: a single token, one model per batch. */
+const MODEL_PATTERN = /^[A-Za-z0-9._:-]+$/
+
+/** Upper bound on rows the panel renders for one result file. */
+const RESULT_ROW_LIMIT = 500
 
 /**
  * An argument problem the model can correct by calling again.
@@ -45,6 +62,23 @@ const DEFAULT_BASE_URL = 'https://api.moonshot.cn/v1'
 function invalidArguments(message) {
   const error = new Error(message)
   error.name = 'ToolArgsError'
+  return error
+}
+
+/**
+ * A route failure that answers with a specific HTTP status instead of the
+ * generic upstream-failure code, so the panel can tell a bad request from a
+ * Kimi API error. The stable `code` lets the browser half localize the message
+ * instead of echoing this Host-side text.
+ * @param {number} status - HTTP status to answer with.
+ * @param {string} message - fallback text a non-localizing client shows.
+ * @param {string} [code] - stable error id the panel translates.
+ * @returns {Error} the failure to throw from a route body.
+ */
+function httpError(status, message, code = '') {
+  const error = new Error(message)
+  error.status = status
+  if (code !== '') error.code = code
   return error
 }
 
@@ -67,7 +101,7 @@ function clampInt(value, min, max) {
  * @returns {Promise<string>} the secret value.
  */
 async function resolveApiKey(ctx, ref) {
-  const store = ctx.get('credentials')
+  const store = serviceOf(ctx, 'credentials')
   if (store !== undefined && typeof store.resolve === 'function') {
     try {
       const hit = await store.resolve(ref)
@@ -154,10 +188,31 @@ function mapBatch(batch) {
  * @param {{ agent?: unknown, signal?: AbortSignal }} exec - tool execution context.
  * @returns {Promise<string>} the calling session's working directory.
  */
+/**
+ * Resolve the working directory service, preferring the optional lookup and
+ * falling back to a directly provided service for embedded callers.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @returns {{ ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string> } | undefined} the service.
+ */
+function directoryService(ctx) {
+  try {
+    const viaGet = serviceOf(ctx, 'workingDirectory')
+    if (viaGet !== undefined) return viaGet
+  } catch {
+    // Fall through to the direct property.
+  }
+  try {
+    return ctx.workingDirectory
+  } catch {
+    return undefined
+  }
+}
+
 async function workingDir(ctx, exec) {
   try {
-    if (exec?.agent !== undefined && typeof ctx.workingDirectory?.ensure === 'function') {
-      return await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+    const directory = directoryService(ctx)
+    if (exec?.agent !== undefined && typeof directory?.ensure === 'function') {
+      return await directory.ensure(exec.agent, exec.signal)
     }
   } catch {
     // Fall back to the host process directory.
@@ -203,27 +258,37 @@ async function readJsonBody(req) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 2 * 1024 * 1024) throw new Error('request body exceeds 2 MiB')
+    if (size > 2 * 1024 * 1024) throw httpError(413, 'request body exceeds 2 MiB', 'body-too-large')
     chunks.push(chunk)
   }
   const text = Buffer.concat(chunks).toString('utf8')
   if (text.trim() === '') return {}
-  const value = JSON.parse(text)
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('request body must be a JSON object')
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    throw httpError(400, 'request body is not valid JSON', 'body-invalid-json')
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw httpError(400, 'request body must be a JSON object', 'body-not-object')
+  }
   return value
 }
 
 /**
  * Project one result file into rows the panel renders.
  * @param {string} text - output JSONL contents.
- * @returns {Array<Record<string, unknown>>} at most 500 rows.
+ * @returns {{ rows: Array<Record<string, unknown>>, truncated: boolean }} at most
+ *   {@link RESULT_ROW_LIMIT} rows, plus whether the file held more.
  */
 function resultRows(text) {
   const rows = []
+  let total = 0
   for (const raw of String(text).split(/\r?\n/)) {
-    if (rows.length >= 500) break
     const line = raw.trim()
     if (line === '') continue
+    total += 1
+    if (rows.length >= RESULT_ROW_LIMIT) continue
     let data
     try {
       data = JSON.parse(line)
@@ -232,29 +297,30 @@ function resultRows(text) {
     }
     const choice = data?.response?.body?.choices?.[0]
     const content = typeof choice?.message?.content === 'string' ? choice.message.content : ''
-    const reasoning = Array.from(String(choice?.message?.reasoning_content ?? '')).length
+    const reasoningChars = Array.from(String(choice?.message?.reasoning_content ?? '')).length
     rows.push({
       customId: String(data?.custom_id ?? ''),
       statusCode: Number(data?.response?.status_code ?? 0),
       finishReason: String(choice?.finish_reason ?? ''),
       content,
-      reasoningNote: content === ''
-        ? `结束原因=${choice?.finish_reason ?? '未知'}，思考 ${reasoning} 字符`
-        : '',
+      reasoningChars,
     })
   }
-  return rows
+  return { rows, truncated: total > rows.length }
 }
 
 /**
  * Parse a `/kimi` command line: leading `--model=`, `--effort=`, `--tokens=`,
- * `--window=` flags (in any order) plus the free-form requirement.
+ * `--window=` flags (in any order) plus the free-form requirement. Only the
+ * flags actually present are returned, so the caller can layer them over the
+ * parameters saved from the dialog instead of replacing the whole set.
  * @param {unknown} input - the command's raw input.
- * @returns {{ model: string, effort: string, tokens: number | undefined, window: string, requirement: string }}
- *   the parameters plus the requirement text.
+ * @returns {{ model?: string, effort?: string, tokens?: number, window?: string, requirement: string }}
+ *   the explicit flags plus the requirement text.
  */
 function parseKimiInput(input) {
-  const parsed = { model: MODEL, effort: 'max', tokens: undefined, window: '24h', requirement: '' }
+  /** @type {{ model?: string, effort?: string, tokens?: number, window?: string, requirement: string }} */
+  const parsed = { requirement: '' }
   const words = String(input ?? '').trim().split(/\s+/).filter(word => word !== '')
   const rest = []
   for (const word of words) {
@@ -264,7 +330,7 @@ function parseKimiInput(input) {
       continue
     }
     const [, key, value] = match
-    if (key === 'model') parsed.model = value
+    if (key === 'model' && MODEL_PATTERN.test(value)) parsed.model = value
     if (key === 'effort' && ['low', 'high', 'max'].includes(value)) parsed.effort = value
     if (key === 'tokens' && Number(value) > 0) parsed.tokens = Math.trunc(Number(value))
     if (key === 'window' && COMPLETION_WINDOWS.includes(value)) parsed.window = value
@@ -273,48 +339,150 @@ function parseKimiInput(input) {
   return parsed
 }
 
+/** Hostnames that always mean "this machine", in the forms a URL can carry. */
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+/**
+ * @param {unknown} hostname - a URL hostname (IPv6 keeps its brackets).
+ * @returns {boolean} whether the hostname names the local machine.
+ */
+function isLoopbackHostname(hostname) {
+  return LOOPBACK_HOSTNAMES.has(String(hostname).toLowerCase())
+}
+
+/**
+ * @param {unknown} value - a Host header or authority.
+ * @returns {string} its hostname, or an empty string when it does not parse.
+ */
+function hostnameOf(value) {
+  try {
+    return new URL(`http://${String(value ?? '')}`).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Whether one request may reach these routes.
+ *
+ * These routes carry this plugin's own credential store, so they follow the
+ * same fence DSH puts in front of its `/api` transport
+ * (`dsh-client-connection`'s `api-request-trust`): the Host header must name
+ * this machine (or a host the profile explicitly allows), a request labelled
+ * cross-site is refused, and an Origin that is present must name this exact
+ * authority. An **absent** Origin is accepted — a browser read over plain HTTP
+ * carries no browser markers, and the Desktop carrier forwards requests without
+ * one; the Host fence above already bound those requests, and it is the header
+ * a rebound page cannot forge. The opaque `null` origin (sandboxed iframe, file:
+ * page) fails to parse and is refused.
+ * @param {import('node:http').IncomingMessage} req - the request to judge.
+ * @param {{ allowedHosts?: string[], advertised?: string }} policy - host policy.
+ * @returns {boolean} whether the request may be answered.
+ */
+function requestAllowed(req, policy) {
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host : ''
+  if (rawHost === '') return false
+  const hostname = hostnameOf(rawHost)
+  if (hostname === '') return false
+  const advertisedHostname = hostnameOf(policy.advertised)
+  const declared = Array.isArray(policy.allowedHosts) ? policy.allowedHosts : []
+  const hostKnown = isLoopbackHostname(hostname)
+    || (advertisedHostname !== '' && hostname === advertisedHostname)
+    || declared.some(entry => hostnameOf(entry) === hostname)
+  if (!hostKnown) return false
+
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false
+
+  const origin = req.headers.origin
+  if (origin === undefined) return true
+  let originUrl
+  try {
+    originUrl = new URL(String(origin))
+  } catch {
+    return false
+  }
+  const scheme = originUrl.protocol === 'https:'
+    ? 'https:'
+    : originUrl.protocol === 'http:' ? 'http:' : undefined
+  if (scheme === undefined) return false
+  let hostUrl
+  try {
+    hostUrl = new URL(`${scheme}//${rawHost}`)
+  } catch {
+    return false
+  }
+  return originUrl.host.toLowerCase() === hostUrl.host.toLowerCase()
+}
+
 /**
  * Register the browser-facing routes the Kimi batch panel polls and calls.
- * Every route requires the `x-kimi-batch` header, which a cross-origin page
- * cannot send without a preflight this server never approves.
+ * Every route is same-origin only (see {@link requestAllowed}); a page this
+ * server did not serve never reaches the credential store, job list, or submit
+ * path.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {{ request: (options: object) => Promise<any> }} client - Batch API client.
  * @returns {void}
  */
-function registerApi(ctx, client, cfg, hooks = {}) {
-  const webServer = ctx.get('webServer')
-  if (webServer === undefined || typeof webServer.register !== 'function') return
+/**
+ * Resolve one optional Service from a context: an injected scope exposes it as
+ * a property, a plain plugin context needs the optional `get` lookup.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - context to read from.
+ * @param {string} name - service key.
+ * @returns {any} the service, or undefined when this context cannot see it.
+ */
+function serviceOf(ctx, name) {
+  try {
+    const direct = ctx[name]
+    if (direct !== undefined) return direct
+  } catch {
+    // An undeclared property throws; the lookup below is the supported path.
+  }
+  try {
+    return typeof ctx.get === 'function' ? ctx.get(name) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function registerApi(ctx, webServer, client, cfg, hooks = {}) {
+  if (webServer === undefined || typeof webServer.register !== 'function') return false
   const keyRef = cfg.apiKeyEnv
+  /** Host policy: loopback, whatever the server advertises, plus profile opt-ins. */
+  const policy = {
+    allowedHosts: Array.isArray(cfg.allowedHosts) ? cfg.allowedHosts : [],
+    advertised: (() => {
+      try {
+        return webServer.getOrigin()
+      } catch {
+        return ''
+      }
+    })(),
+  }
 
   const handler = async (req, res) => {
-    const origin = req.headers.origin
-    let sameOrigin = false
-    try {
-      sameOrigin = origin !== undefined && origin === webServer.getOrigin()
-    } catch {
-      sameOrigin = false
-    }
-    if (origin === 'null' || sameOrigin) {
-      res.setHeader('access-control-allow-origin', String(origin))
-      res.setHeader('vary', 'origin')
-      res.setHeader('access-control-allow-headers', 'x-kimi-batch, content-type')
-      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
-    }
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204)
-      res.end()
+    if (!requestAllowed(req, policy)) {
+      // Echo the facts the fence judged: the client already sent them, and a
+      // rejected request is much easier to diagnose than a bare 403.
+      sendJson(res, 403, {
+        error: 'forbidden: this route answers same-origin requests only',
+        code: 'forbidden',
+        host: String(req.headers.host ?? ''),
+        origin: req.headers.origin === undefined ? 'absent' : String(req.headers.origin),
+        site: req.headers['sec-fetch-site'] === undefined ? 'absent' : String(req.headers['sec-fetch-site']),
+      })
       return
     }
-    if (req.headers['x-kimi-batch'] !== '1') {
-      sendJson(res, 403, { error: 'forbidden: missing x-kimi-batch header' })
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'cache-control': 'no-store' })
+      res.end()
       return
     }
     const url = new URL(req.url ?? '/', 'http://localhost')
     const route = url.pathname.slice(API_PREFIX.length)
     try {
       if (route === '/credential') {
-        const store = ctx.get('credentials')
-        if (store === undefined || typeof store.describe !== 'function' || typeof store.set !== 'function') {
+        const store = serviceOf(ctx, 'credentials')
+        if (store === undefined || typeof store.describe !== 'function') {
           sendJson(res, 200, { supported: false, configured: false, writable: false, source: '', masked: '', ref: keyRef })
           return
         }
@@ -335,19 +503,34 @@ function registerApi(ctx, client, cfg, hooks = {}) {
           })
           return
         }
-        if (req.method === 'POST') {
+        if (req.method === 'POST' || req.method === 'DELETE') {
+          const method = req.method === 'POST' ? 'set' : 'unset'
+          if (typeof store[method] !== 'function') {
+            throw httpError(503, `当前凭据提供方不支持 ${method === 'set' ? '写入' : '清除'} ${keyRef}`, 'credential-unsupported')
+          }
+          let info = {}
+          try {
+            info = (await store.describe(keyRef)) ?? {}
+          } catch {
+            info = {}
+          }
+          if (info.writable === false) {
+            throw httpError(403, `凭据 ${keyRef} 当前来源不可写（${String(info.source ?? 'unknown')}）`, 'credential-readonly')
+          }
+          if (req.method === 'DELETE') {
+            await store.unset(keyRef)
+            sendJson(res, 200, { cleared: true })
+            return
+          }
           const body = await readJsonBody(req)
           const value = String(body.apiKey ?? '').trim()
-          if (value.length < 10 || /\s/.test(value)) {
-            throw new Error('API Key 格式不正确：不能为空，也不能包含空格')
+          // Printable ASCII without spaces: every provider key this plugin
+          // serves has that shape, and it rejects pasted line breaks or labels.
+          if (!/^[!-~]{10,}$/.test(value)) {
+            throw httpError(400, 'API Key 格式不正确：应为不含空格的可打印字符，长度至少 10', 'credential-format')
           }
           await store.set(keyRef, value)
           sendJson(res, 200, { saved: true })
-          return
-        }
-        if (req.method === 'DELETE') {
-          await store.unset(keyRef)
-          sendJson(res, 200, { cleared: true })
           return
         }
         sendJson(res, 405, { error: '不支持的方法' })
@@ -379,8 +562,8 @@ function registerApi(ctx, client, cfg, hooks = {}) {
         if (req.method === 'POST') {
           const body = await readJsonBody(req)
           const stored = hooks.commandParams
-          if (stored === undefined) throw new Error('参数存储不可用')
-          if (typeof body.model === 'string' && body.model.trim() !== '') stored.model = body.model.trim()
+          if (stored === undefined) throw httpError(503, '参数存储不可用', 'params-unavailable')
+          if (typeof body.model === 'string' && MODEL_PATTERN.test(body.model.trim())) stored.model = body.model.trim()
           if (typeof body.reasoning_effort === 'string' && ['low', 'high', 'max'].includes(body.reasoning_effort)) {
             stored.effort = body.reasoning_effort
           }
@@ -398,30 +581,6 @@ function registerApi(ctx, client, cfg, hooks = {}) {
           })
           return
         }
-      }
-      if (route === '/send' && req.method === 'POST') {
-        const body = await readJsonBody(req)
-        const sessionId = String(body.sessionId ?? '').trim()
-        if (sessionId === '') throw new Error('缺少会话 id，无法把请求交给模型')
-        const model = typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : MODEL
-        const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : 'max'
-        const maxTokens = Number(body.max_completion_tokens)
-        const completionWindow = typeof body.completion_window === 'string' ? body.completion_window : '24h'
-        const instruction = [
-          '[KIMI BATCH] 用户通过「Kimi 批任务」弹窗设定了本次批任务的参数；提示词由你根据当前对话上下文自己撰写。',
-          `模型：${model}；思考强度：${effort}；`
-          + `最大输出token：${Number.isFinite(maxTokens) && maxTokens > 0 ? Math.trunc(maxTokens) : '不设置'}；`
-          + `截止时间：${completionWindow}。`,
-          '请据此调用 kimi_batch_submit：requests 由你决定，并带上同样的 model / reasoning_effort / '
-          + 'max_completion_tokens / completion_window。一个批次只能用一个模型。',
-          '提交后只回报 batch id 和条数，不要等待完成——任务结束时会自动收到通知。',
-        ].join('\n')
-        const armed = typeof hooks.scheduleOnce === 'function'
-          ? await hooks.scheduleOnce(sessionId, 'Kimi 批任务提交', instruction)
-          : false
-        if (!armed) throw new Error('当前配置没有可用的定时投递服务，无法把请求交给模型')
-        sendJson(res, 200, { scheduled: true })
-        return
       }
       if (route === '/state' && req.method === 'GET') {
         const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? 20) || 20))
@@ -444,21 +603,25 @@ function registerApi(ctx, client, cfg, hooks = {}) {
       if (route === '/submit' && req.method === 'POST') {
         const body = await readJsonBody(req)
         const prompts = Array.isArray(body.prompts) ? body.prompts.map(value => String(value)).filter(value => value.trim() !== '') : []
-        if (prompts.length === 0) throw new Error('prompts must contain at least one non-empty line')
+        if (prompts.length === 0) throw httpError(400, 'prompts must contain at least one non-empty line', 'prompts-empty')
         const requested = typeof body.model === 'string' ? body.model.trim() : ''
-        const model = /^[A-Za-z0-9._:-]+$/.test(requested) ? requested : MODEL
+        if (requested !== '' && !MODEL_PATTERN.test(requested)) {
+          throw httpError(400, `invalid model id "${requested}"`, 'model-invalid')
+        }
+        const model = requested === '' ? MODEL : requested
+        // The panel's single system prompt applies to every request in the batch.
+        const system = typeof body.system === 'string' && body.system.trim() !== '' ? body.system : undefined
         const maxTokens = Number(body.max_completion_tokens)
-        // reasoning_effort belongs to the K3 series; older models take `thinking` instead.
-        const effort = typeof body.reasoning_effort === 'string' && model.startsWith('kimi-k3')
-          ? body.reasoning_effort
-          : undefined
-        const lines = prompts.map((prompt, index) => buildRequestLine({ prompt }, index, {
+        const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined
+        const lines = prompts.map((prompt, index) => buildRequestLine({ prompt, system }, index, {
           maxCompletionTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.trunc(maxTokens) : undefined,
           reasoningEffort: effort,
           model,
         }))
         const payload = serializeRequests(lines)
-        if (Buffer.byteLength(payload, 'utf8') > MAX_INPUT_BYTES) throw new Error('input exceeds the 100 MiB Batch API limit')
+        if (Buffer.byteLength(payload, 'utf8') > MAX_INPUT_BYTES) {
+          throw httpError(413, 'input exceeds the 100 MiB Batch API limit', 'input-too-large')
+        }
         const form = new FormData()
         form.set('purpose', 'batch')
         form.set('file', new Blob([payload], { type: 'application/jsonl' }), 'requests.jsonl')
@@ -473,16 +636,25 @@ function registerApi(ctx, client, cfg, hooks = {}) {
           apiPath: '/batches',
           json: { input_file_id: fileId, endpoint: BATCH_ENDPOINT, completion_window: window },
         })
-        sendJson(res, 200, { batchId: String(batch?.id ?? ''), total: lines.length })
+        // The panel submits on behalf of the Session it is showing; when the
+        // client could name it, its completion wakes that Session like any
+        // tool submission does.
+        const wakeSession = typeof body.sessionId === 'string' ? body.sessionId.trim().slice(0, 200) : ''
+        const batchId = String(batch?.id ?? '')
+        const wake = typeof hooks.trackBatch === 'function' ? hooks.trackBatch(batchId, wakeSession) : false
+        sendJson(res, 200, { batchId, total: lines.length, model, wake })
         return
       }
       if (route === '/result' && req.method === 'POST') {
         const body = await readJsonBody(req)
         const batchId = String(body.batchId ?? '').trim()
-        if (batchId === '') throw new Error('batchId is required')
+        if (batchId === '') throw httpError(400, 'batchId is required', 'batch-id-required')
         const batch = mapBatch(await client.request({ apiPath: `/batches/${encodeURIComponent(batchId)}` }))
         if (batch.outputFileId === '') {
-          sendJson(res, 200, { batchId, status: batch.status, rows: [], ok: 0, empty: 0, failed: 0 })
+          sendJson(res, 200, {
+            batchId, status: batch.status, rows: [], truncated: false, rowLimit: RESULT_ROW_LIMIT,
+            ok: 0, empty: 0, failed: 0,
+          })
           return
         }
         const text = await client.request({
@@ -490,10 +662,13 @@ function registerApi(ctx, client, cfg, hooks = {}) {
           expectText: true,
         })
         const summary = summarizeResults(text)
+        const projected = resultRows(text)
         sendJson(res, 200, {
           batchId,
           status: batch.status,
-          rows: resultRows(text),
+          rows: projected.rows,
+          truncated: projected.truncated,
+          rowLimit: RESULT_ROW_LIMIT,
           ok: summary.ok,
           empty: summary.empty,
           failed: summary.failed,
@@ -503,24 +678,32 @@ function registerApi(ctx, client, cfg, hooks = {}) {
       if (route === '/cancel' && req.method === 'POST') {
         const body = await readJsonBody(req)
         const batchId = String(body.batchId ?? '').trim()
-        if (batchId === '') throw new Error('batchId is required')
+        if (batchId === '') throw httpError(400, 'batchId is required', 'batch-id-required')
         const batch = await client.request({ method: 'POST', apiPath: `/batches/${encodeURIComponent(batchId)}/cancel` })
         sendJson(res, 200, { batchId, status: String(batch?.status ?? 'unknown') })
         return
       }
       sendJson(res, 404, { error: `no route ${req.method} ${url.pathname}` })
     } catch (error) {
-      sendJson(res, 502, { error: error?.message ?? String(error) })
+      const status = Number.isInteger(error?.status) ? error.status : 502
+      const code = typeof error?.code === 'string' && error.code !== ''
+        ? error.code
+        : (status === 502 ? 'upstream' : '')
+      sendJson(res, status, {
+        error: error?.message ?? String(error),
+        ...(code === '' ? {} : { code }),
+      })
     }
   }
 
   ctx.effect(() => webServer.register({ kind: 'prefix', path: API_PREFIX, handler }))
+  return true
 }
 
 /**
  * Register the Kimi batch tools.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
- * @param {{ apiKeyEnv?: string, baseURL?: string }} [config] - bundle configuration.
+ * @param {{ apiKeyEnv?: string, baseURL?: string, allowedHosts?: string[] }} [config] - bundle configuration.
  * @returns {void}
  */
 export function apply(ctx, config = {}) {
@@ -531,6 +714,11 @@ export function apply(ctx, config = {}) {
     baseURL: typeof config.baseURL === 'string' && config.baseURL.trim() !== ''
       ? config.baseURL.trim()
       : DEFAULT_BASE_URL,
+    // Extra hostnames the panel's same-origin routes accept, for a reverse
+    // proxy or tunnel that reaches this GUI under another name.
+    allowedHosts: Array.isArray(config.allowedHosts)
+      ? config.allowedHosts.filter(entry => typeof entry === 'string' && entry.trim() !== '')
+      : [],
   }
   const client = createClient(ctx, cfg)
 
@@ -547,7 +735,7 @@ export function apply(ctx, config = {}) {
    * @returns {Promise<boolean>} whether the task was armed.
    */
   async function scheduleOnce(sessionId, title, prompt) {
-    const schedule = ctx.get('schedule')
+    const schedule = serviceOf(ctx, 'schedule')
     if (schedule === undefined || typeof schedule.create !== 'function') return false
     try {
       await schedule.create({
@@ -596,7 +784,7 @@ export function apply(ctx, config = {}) {
    * @returns {boolean} whether the job was registered.
    */
   function startBatchJob(sessionId, batchId) {
-    const jobs = ctx.get('jobs')
+    const jobs = serviceOf(ctx, 'jobs')
     if (jobs === undefined || typeof jobs.start !== 'function') return false
     try {
       jobs.start({
@@ -606,23 +794,53 @@ export function apply(ctx, config = {}) {
         run: (job) => {
           let settled = false
           /** @type {(outcome: Record<string, unknown>) => void} */
-          let resolveDone = () => {}
-          const done = new Promise(resolve => { resolveDone = resolve })
+          let notify = () => {}
+          const done = new Promise(resolve => { notify = resolve })
+          const controller = new AbortController()
+          /**
+           * Settle once: releases the caller and stops the poll loop's pending
+           * sleep or fetch. Without the abort a kill left the loop running until
+           * the batch reached a terminal status, which can be a day later.
+           */
           const finish = (outcome) => {
             if (settled) return
             settled = true
-            resolveDone(outcome)
+            controller.abort()
+            notify(outcome)
           }
+          /**
+           * Sleep that wakes early on settle and never holds the process open.
+           * The abort listener is removed when the timer fires so a long batch
+           * does not accumulate one per poll.
+           */
+          const pause = (ms) => new Promise((resolve) => {
+            let finished = false
+            const release = () => {
+              if (finished) return
+              finished = true
+              clearTimeout(timer)
+              controller.signal.removeEventListener('abort', release)
+              resolve()
+            }
+            const timer = setTimeout(release, ms)
+            timer.unref?.()
+            controller.signal.addEventListener('abort', release, { once: true })
+          })
           void (async () => {
             try {
-              for (;;) {
+              while (!settled) {
                 let batch
                 try {
-                  batch = mapBatch(await client.request({ apiPath: `/batches/${encodeURIComponent(batchId)}` }))
+                  batch = mapBatch(await client.request({
+                    apiPath: `/batches/${encodeURIComponent(batchId)}`,
+                    signal: controller.signal,
+                  }))
                 } catch {
-                  await new Promise(resolve => setTimeout(resolve, 20000))
+                  if (settled) return
+                  await pause(20000)
                   continue
                 }
+                if (settled) return
                 job.updateProgress(`${batch.status} ${batch.completed}/${batch.total}`)
                 if (isTerminal(batch.status)) {
                   job.append(`批任务 ${batchId} 已 ${batch.status}：${batch.completed}/${batch.total} 完成`
@@ -634,10 +852,10 @@ export function apply(ctx, config = {}) {
                   })
                   return
                 }
-                await new Promise(resolve => setTimeout(resolve, 15000))
+                await pause(15000)
               }
             } catch (error) {
-              finish({ status: 'failed', detail: error?.message ?? String(error) })
+              if (!settled) finish({ status: 'failed', detail: error?.message ?? String(error) })
             }
           })()
           return {
@@ -655,19 +873,24 @@ export function apply(ctx, config = {}) {
   /**
    * Remember that a batch belongs to a session, so its completion wakes it.
    * Prefers a background job; falls back to a scheduled reminder when the
-   * composition provides no job controller.
+   * composition provides no job controller but does provide the schedule
+   * service. Without either channel the wait is not tracked and the caller is
+   * told honestly, rather than being promised a wake that cannot arrive.
    * @param {string} batchId - created batch.
    * @param {string} sessionId - owning session, when known.
+   * @returns {boolean} whether a completion notice can reach that session.
    */
   function trackBatch(batchId, sessionId) {
-    if (typeof batchId !== 'string' || batchId === '') return
-    if (typeof sessionId !== 'string' || sessionId === '') return
-    if (startBatchJob(sessionId, batchId)) return
+    if (typeof batchId !== 'string' || batchId === '') return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (startBatchJob(sessionId, batchId)) return true
+    if (serviceOf(ctx, 'schedule') === undefined) return false
     wakeQueue.set(batchId, sessionId)
     if (wakeTimer === null) {
       wakeTimer = setInterval(() => { void flushWakeQueue() }, 30000)
       wakeTimer.unref?.()
     }
+    return true
   }
 
   if (typeof ctx.effect === 'function') {
@@ -680,25 +903,49 @@ export function apply(ctx, config = {}) {
   /** Parameters saved from the dialog; `/kimi` lines without flags use them. */
   const commandParams = { model: MODEL, effort: 'max', tokens: undefined, window: '24h' }
 
-  registerApi(ctx, client, cfg, { scheduleOnce, commandParams })
+  /**
+   * Install the panel routes once a browser-facing server exists. A plugin that
+   * activates early — a small `inject` set makes that likely — runs before the
+   * web stack provides `webServer`, and `ctx.get` cannot recover on its own, so
+   * the deferred `ctx.inject` below is what actually makes the routes appear.
+   */
+  let apiInstalled = false
+  const installApi = (scope) => {
+    if (apiInstalled) return
+    apiInstalled = registerApi(scope, serviceOf(scope, 'webServer'), client, cfg, {
+      scheduleOnce, commandParams, trackBatch,
+    })
+  }
+  installApi(ctx)
+  if (!apiInstalled && typeof ctx.inject === 'function') ctx.inject(['webServer'], installApi)
 
-  if (ctx.commands !== undefined && typeof ctx.commands.register === 'function') {
-    ctx.commands.register({
+  /** The Host command row, installed the same way for the same reason. */
+  let commandInstalled = false
+  const installCommands = (scope) => {
+    if (commandInstalled) return
+    const commands = serviceOf(scope, 'commands')
+    if (commands === undefined || typeof commands.register !== 'function') return
+    commandInstalled = true
+    commands.register({
       name: 'kimi',
-      description: '提交 Kimi 批任务：写清你要做什么，模型据此生成请求',
-      input: { hint: '<要做什么>' },
+      // Host command copy is a single string with no locale dimension, so it
+      // carries both languages instead of guessing the reader's.
+      description: '提交 Kimi 批任务 / Submit a Kimi batch job',
+      input: { hint: '<要做什么 / what to do>' },
       handler: async ({ agent, rawInput }) => {
         const sessionId = agent?.session?.id
         if (typeof sessionId !== 'string' || sessionId === '') {
           return { kind: 'error', text: '当前会话不可用，无法把任务交给模型' }
         }
-        const parsed = parseKimiInput(rawInput)
-        if (parsed.model === MODEL && parsed.effort === 'max' && parsed.tokens === undefined && parsed.window === '24h') {
-          // No flags on the line: fall back to the parameters saved from the dialog.
-          parsed.model = commandParams.model
-          parsed.effort = commandParams.effort
-          parsed.tokens = commandParams.tokens
-          parsed.window = commandParams.window
+        const explicit = parseKimiInput(rawInput)
+        // Flags on the line win; everything the user left out keeps the value
+        // saved from the dialog instead of snapping back to a hard default.
+        const parsed = {
+          model: explicit.model ?? commandParams.model,
+          effort: explicit.effort ?? commandParams.effort,
+          tokens: explicit.tokens ?? commandParams.tokens,
+          window: explicit.window ?? commandParams.window,
+          requirement: explicit.requirement,
         }
         const instruction = [
           '[KIMI BATCH] 用户通过 /kimi 命令提出了批任务需求，提示词由你根据对话上下文和这条需求撰写。',
@@ -718,14 +965,17 @@ export function apply(ctx, config = {}) {
       },
     })
   }
+  installCommands(ctx)
+  if (!commandInstalled && typeof ctx.inject === 'function') ctx.inject(['commands'], installCommands)
 
   ctx.tools.register({
     name: 'kimi_batch_submit',
     description:
-      `Upload one JSONL job to the Kimi Batch API and create the batch (model fixed to ${MODEL}; `
-      + 'batch jobs are asynchronous and finish later). Build the file from `requests`, or upload an '
-      + 'existing `jsonl` file, which is normalized: the model is forced, batch-forbidden sampling '
-      + 'keys are dropped, and ids must be unique. Returns the batch id for the status and fetch tools.',
+      'Upload one JSONL job to the Kimi Batch API and create the batch. Batch jobs are asynchronous and '
+      + `finish later, and one batch carries exactly one model (default ${MODEL}). Build the file from `
+      + '`requests`, or upload an existing `jsonl` file, which is normalized: `model` is written over every '
+      + 'line, batch-forbidden sampling keys are dropped, and ids must be unique. Returns the batch id for '
+      + 'the status and fetch tools.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -748,19 +998,23 @@ export function apply(ctx, config = {}) {
           type: 'string',
           description: 'Path to an existing .jsonl file, relative to the working directory. Each line needs custom_id, method, url, and body.',
         },
+        model: {
+          type: 'string',
+          description: `Model every request in this batch names; defaults to ${MODEL}. It must be listed under Kimi batch pricing (for example ${MODEL} or kimi-k3); highspeed variants are not batch-priced.`,
+        },
         max_completion_tokens: {
           type: 'integer',
-          description: 'Output cap for every request built from `requests`. Omit to use the model default (131072 for K3, max 1048576). A thinking model that reaches the cap returns empty content with finish_reason "length".',
+          description: 'Output cap for every request built from `requests`. Omit to use the model default (131072 for K3); values are clamped to the documented ceiling of 1048576. A thinking model that reaches the cap returns empty content with finish_reason "length".',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['low', 'high', 'max'],
-          description: 'Reasoning strength for every request built from `requests`. Defaults to the model default (max). Lower effort leaves more of the output cap for the answer.',
+          description: 'Reasoning strength for every request built from `requests`. Defaults to the model default (max). Only the K3 series accepts it; other models drop it.',
         },
         completion_window: {
           type: 'string',
           enum: [...COMPLETION_WINDOWS],
-          description: 'How long the batch may run before it expires. Defaults to 24h; larger windows raise completion odds for big jobs.',
+          description: 'How long the batch may run before it expires (the API accepts 12h–7d; these are its presets). Defaults to 24h; larger windows raise completion odds for big jobs.',
         },
       },
     },
@@ -789,6 +1043,14 @@ export function apply(ctx, config = {}) {
       if (hasRequests && hasJsonl) throw invalidArguments('pass either `requests` or `jsonl`, not both')
       if (!hasRequests && !hasJsonl) throw invalidArguments('pass `requests` or `jsonl`')
 
+      const requested = typeof args?.model === 'string' ? args.model.trim() : ''
+      if (requested !== '' && !MODEL_PATTERN.test(requested)) {
+        throw invalidArguments(`\`model\` must be one model id such as "${MODEL}"`)
+      }
+      // One batch carries exactly one model; `buildRequestLine` and
+      // `normalizeJsonl` write this value over whatever a line carried.
+      const model = requested === '' ? MODEL : requested
+
       const cwd = await workingDir(ctx, exec)
       /** @type {Array<Record<string, unknown>>} */
       let lines
@@ -799,7 +1061,7 @@ export function apply(ctx, config = {}) {
         const reasoningEffort = typeof args.reasoning_effort === 'string' ? args.reasoning_effort : undefined
         const seen = new Set()
         lines = args.requests.map((entry, index) => {
-          const line = buildRequestLine(entry, index, { maxCompletionTokens, reasoningEffort })
+          const line = buildRequestLine(entry, index, { maxCompletionTokens, reasoningEffort, model })
           const id = line.custom_id
           if (seen.has(id)) throw invalidArguments(`duplicate request id "${id}"`)
           seen.add(id)
@@ -813,7 +1075,7 @@ export function apply(ctx, config = {}) {
         } catch (error) {
           throw invalidArguments(`cannot read ${file}: ${error?.message ?? String(error)}`)
         }
-        lines = normalizeJsonl(text)
+        lines = normalizeJsonl(text, model)
       }
 
       const payload = serializeRequests(lines)
@@ -823,7 +1085,7 @@ export function apply(ctx, config = {}) {
       }
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-      const requestsFile = await writeFile(path.join(cwd, 'kimi-batch'), `${stamp}-requests.jsonl`, payload)
+      const requestsFile = await writeFile(path.join(cwd, OUTPUT_DIR), `${stamp}-requests.jsonl`, payload)
 
       const form = new FormData()
       form.set('purpose', 'batch')
@@ -850,7 +1112,7 @@ export function apply(ctx, config = {}) {
         status: String(batch?.status ?? 'unknown'),
         total: lines.length,
         requestsFile,
-        model: MODEL,
+        model,
       }
     },
   })
@@ -932,7 +1194,8 @@ export function apply(ctx, config = {}) {
     name: 'kimi_batch_fetch',
     description:
       'Download a finished Kimi batch job\'s result JSONL (and its error file when the API reports one) '
-      + 'into the workspace, and summarize counts plus the first rows. Read the saved file for the full results.',
+      + 'into the workspace under `.dsh/kimi-batch/`, and summarize counts plus the first rows. Read the '
+      + 'saved file for the full results.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -986,7 +1249,7 @@ export function apply(ctx, config = {}) {
         throw invalidArguments(`batch ${batchId} has no output file yet (status ${batch.status})`)
       }
       const cwd = await workingDir(ctx, exec)
-      const dir = path.join(cwd, 'kimi-batch', batchId)
+      const dir = path.join(cwd, OUTPUT_DIR, batchId)
       const outputText = await client.request({
         apiPath: `/files/${encodeURIComponent(batch.outputFileId)}/content`,
         expectText: true,

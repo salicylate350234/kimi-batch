@@ -2,7 +2,7 @@
  * List recent Kimi batch jobs with local timestamps, so a job submitted in
  * another session can be identified and checked.
  *
- * Run from the workspace: node kimi-batch/scripts/list-jobs.mjs
+ * Run from the workspace: node dev/list-jobs.mjs
  */
 
 import { apply } from '../index.js'

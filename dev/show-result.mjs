@@ -1,6 +1,6 @@
 /**
  * Fetch one Kimi batch job and print its answers.
- * Usage: node kimi-batch/scripts/show-result.mjs <batchId>
+ * Usage: node dev/show-result.mjs <batchId>
  */
 
 import fs from 'node:fs/promises'

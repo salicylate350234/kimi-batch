@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="A sidebar list of request rows flowing into three background batch job cards, the first marked complete">
+  <rect x="8" y="8" width="624" height="284" rx="18" fill="#141821" stroke="#2a3140" stroke-width="2"/>
+  <circle cx="40" cy="36" r="5" fill="#3a4356"/>
+  <circle cx="58" cy="36" r="5" fill="#3a4356"/>
+  <circle cx="76" cy="36" r="5" fill="#7aa2ff"/>
+  <rect x="32" y="58" width="64" height="196" rx="12" fill="#1b202b" stroke="#2a3140" stroke-width="1.5"/>
+  <rect x="48" y="76" width="32" height="32" rx="9" fill="#7aa2ff" opacity="0.85"/>
+  <rect x="48" y="120" width="32" height="32" rx="9" fill="#2a3140"/>
+  <rect x="48" y="164" width="32" height="32" rx="9" fill="#2a3140"/>
+  <rect x="48" y="208" width="32" height="8" rx="4" fill="#2a3140"/>
+  <g fill="#1b202b" stroke="#2a3140" stroke-width="1.5">
+    <rect x="116" y="64" width="240" height="26" rx="8"/>
+    <rect x="116" y="100" width="240" height="26" rx="8"/>
+    <rect x="116" y="136" width="240" height="26" rx="8"/>
+    <rect x="116" y="172" width="240" height="26" rx="8"/>
+    <rect x="116" y="208" width="240" height="26" rx="8"/>
+  </g>
+  <g fill="#3a4356">
+    <rect x="128" y="73" width="120" height="8" rx="4"/>
+    <rect x="128" y="109" width="150" height="8" rx="4"/>
+    <rect x="128" y="145" width="96" height="8" rx="4"/>
+    <rect x="128" y="181" width="132" height="8" rx="4"/>
+    <rect x="128" y="217" width="108" height="8" rx="4"/>
+  </g>
+  <g fill="#7aa2ff">
+    <circle cx="340" cy="77" r="4"/>
+    <circle cx="340" cy="113" r="4"/>
+    <circle cx="340" cy="149" r="4"/>
+    <circle cx="340" cy="185" r="4"/>
+    <circle cx="340" cy="221" r="4"/>
+  </g>
+  <path d="M372 150 H408" stroke="#7aa2ff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M398 138 L412 150 L398 162" fill="none" stroke="#7aa2ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#1b202b" stroke="#2a3140" stroke-width="1.5">
+    <rect x="438" y="62" width="170" height="52" rx="10"/>
+    <rect x="438" y="124" width="170" height="52" rx="10"/>
+    <rect x="438" y="186" width="170" height="52" rx="10"/>
+  </g>
+  <g fill="#3a4356">
+    <rect x="454" y="78" width="96" height="8" rx="4"/>
+    <rect x="454" y="94" width="64" height="8" rx="4"/>
+    <rect x="454" y="140" width="88" height="8" rx="4"/>
+    <rect x="454" y="156" width="72" height="8" rx="4"/>
+    <rect x="454" y="202" width="104" height="8" rx="4"/>
+    <rect x="454" y="218" width="56" height="8" rx="4"/>
+  </g>
+  <circle cx="586" cy="78" r="7" fill="#3ddc84"/>
+  <path d="M582 78 L585 81 L590 74" fill="none" stroke="#141821" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="586" cy="140" r="7" fill="none" stroke="#7aa2ff" stroke-width="2.5"/>
+  <circle cx="586" cy="202" r="7" fill="none" stroke="#3a4356" stroke-width="2.5"/>
+</svg>

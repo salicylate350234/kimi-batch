@@ -2,7 +2,7 @@
  * Watch one Kimi batch job until it reaches a terminal status, then print the
  * result summary and the first answer.
  *
- * Usage: node kimi-batch/scripts/watch.mjs <batchId> [maxMinutes]
+ * Usage: node dev/watch.mjs <batchId> [maxMinutes]
  */
 
 import { apply } from '../index.js'

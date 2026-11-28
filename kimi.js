@@ -2,18 +2,37 @@
  * Pure request/result shaping for the Kimi (Moonshot) Batch API.
  *
  * This module has no harness imports and no I/O, so it can be unit-tested with
- * plain Node. The batch model is fixed here: every request body this module
- * emits names `kimi-k3.1-pro`, and batch-forbidden sampling keys are dropped.
+ * plain Node. One batch carries exactly one model, so every request body this
+ * module emits names the model its caller chose (defaulting to
+ * `kimi-k3.1-pro`), and batch-forbidden sampling keys are dropped.
  */
 
-/** The only model these tools submit. Batch pricing lists it; highspeed variants are excluded. */
+/** Default batch model; batch pricing lists it, and highspeed variants are excluded. */
 export const MODEL = 'kimi-k3.1-pro'
+
+/**
+ * Largest `max_completion_tokens` the Batch API accepts. The panel defaults to
+ * this value and every request is clamped to it, so an over-limit number typed
+ * by hand never reaches the API as a 400.
+ */
+export const MAX_COMPLETION_TOKENS = 1048576
 
 /** The one endpoint a batch may target. */
 export const BATCH_ENDPOINT = '/v1/chat/completions'
 
-/** Accepted completion windows, matching the Kimi Batch API. */
+/** Accepted completion windows, matching the Kimi Batch API's documented presets (12h–7d). */
 export const COMPLETION_WINDOWS = ['24h', '3d', '7d']
+
+/**
+ * Whether one model accepts `reasoning_effort`. The K3 series always thinks and
+ * takes the field; every other batch model takes the older `thinking` knob, so
+ * sending `reasoning_effort` to them is a validation error.
+ * @param {string} model - model id.
+ * @returns {boolean} whether the body may carry `reasoning_effort`.
+ */
+export function acceptsReasoningEffort(model) {
+  return String(model ?? '').startsWith('kimi-k3')
+}
 
 /**
  * Sampling keys the Batch API refuses. They are stripped rather than rejected,
@@ -74,9 +93,14 @@ export function buildRequestLine(entry, index, options = {}) {
   /** @type {Record<string, unknown>} */
   const body = { model, messages }
   const maxTokens = Number(entry?.max_completion_tokens ?? options.maxCompletionTokens)
-  if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_completion_tokens = Math.trunc(maxTokens)
+  if (Number.isFinite(maxTokens) && maxTokens > 0) {
+    body.max_completion_tokens = Math.min(Math.trunc(maxTokens), MAX_COMPLETION_TOKENS)
+  }
+  // `reasoning_effort` belongs to the K3 series; older batch models take `thinking` instead.
   const effort = entry?.reasoning_effort ?? options.reasoningEffort
-  if (typeof effort === 'string' && effort.trim() !== '') body.reasoning_effort = effort.trim()
+  if (typeof effort === 'string' && effort.trim() !== '' && acceptsReasoningEffort(model)) {
+    body.reasoning_effort = effort.trim()
+  }
   return {
     custom_id: id,
     method: 'POST',
@@ -90,9 +114,10 @@ export function buildRequestLine(entry, index, options = {}) {
  * @param {string} line - raw text of one line.
  * @param {number} index - zero-based line position, for messages.
  * @param {Set<string>} seen - ids already used in this file.
+ * @param {string} [model] - model every line must name; defaults to {@link MODEL}.
  * @returns {Record<string, unknown>} the normalized line.
  */
-export function normalizeLine(line, index, seen) {
+export function normalizeLine(line, index, seen, model = MODEL) {
   let parsed
   try {
     parsed = JSON.parse(line)
@@ -117,23 +142,24 @@ export function normalizeLine(line, index, seen) {
     custom_id: customId,
     method: 'POST',
     url: BATCH_ENDPOINT,
-    body: { ...stripForbiddenKeys(body), model: MODEL },
+    body: { ...stripForbiddenKeys(body), model },
   }
 }
 
 /**
  * Normalize a whole JSONL document.
  * @param {string} text - the file contents.
+ * @param {string} [model] - model every line must name; defaults to {@link MODEL}.
  * @returns {Array<Record<string, unknown>>} normalized lines; an empty file is an error.
  */
-export function normalizeJsonl(text) {
+export function normalizeJsonl(text, model = MODEL) {
   const seen = new Set()
   const lines = []
   const raw = String(text).split(/\r?\n/)
   for (let i = 0; i < raw.length; i++) {
     const line = raw[i].trim()
     if (line === '') continue
-    lines.push(normalizeLine(line, i, seen))
+    lines.push(normalizeLine(line, i, seen, model))
   }
   if (lines.length === 0) throw new Error('the JSONL input contains no requests')
   return lines

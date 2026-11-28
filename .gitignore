@@ -1,4 +1,6 @@
 # Local Kimi batch artifacts written by the plugin at runtime.
+.dsh/
+# Legacy output location used before 0.6.0 (still ignored so old runs stay out of git).
 batch_*/
 *-requests.jsonl
 last-resubmit.json

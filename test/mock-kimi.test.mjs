@@ -115,11 +115,18 @@ process.env.MOONSHOT_API_KEY = API_KEY
 
 /** @type {Map<string, any>} */
 const tools = new Map()
+const services = {
+  workingDirectory: { ensure: async () => workspace },
+  credentials: undefined,
+  commands: undefined,
+  webServer: undefined,
+  schedule: undefined,
+  jobs: undefined,
+}
 const ctx = {
-  get: () => undefined,
+  get: name => services[name],
   effect: (factory) => factory(),
   tools: { register: (definition) => { tools.set(definition.name, definition) } },
-  workingDirectory: { ensure: async () => workspace },
 }
 apply(ctx, { apiKeyEnv: 'MOONSHOT_API_KEY', baseURL })
 
@@ -164,6 +171,41 @@ const saved = await fs.readFile(submitted.requestsFile, 'utf8')
 assert.equal(saved.trim().split('\n').length, 2)
 assert.match(saved, /"custom_id":"a"/)
 assert.match(saved, /"role":"system"/)
+assert.ok(submitted.requestsFile.includes(path.join('.dsh', 'kimi-batch')), 'requests JSONL lands under .dsh/kimi-batch')
+
+// 1b. A caller-chosen model reaches every line, and a non-K3 model drops the
+//     K3-only thinking field instead of sending an invalid body.
+const chosen = await call('kimi_batch_submit', {
+  model: 'kimi-k3',
+  requests: [{ prompt: '提问 C' }],
+  reasoning_effort: 'high',
+})
+assert.equal(chosen.model, 'kimi-k3')
+assert.match(uploadedText, /"model":"kimi-k3"/)
+assert.doesNotMatch(uploadedText, /kimi-k3\.1-pro/)
+assert.match(uploadedText, /"reasoning_effort":"high"/)
+
+const nonK3 = await call('kimi_batch_submit', {
+  model: 'kimi-k2.6',
+  requests: [{ prompt: '提问 D' }],
+  reasoning_effort: 'max',
+})
+assert.equal(nonK3.model, 'kimi-k2.6')
+assert.match(uploadedText, /"model":"kimi-k2\.6"/)
+assert.doesNotMatch(uploadedText, /reasoning_effort/)
+
+// 1c. An invalid model id is an argument error, not an API call.
+await assert.rejects(
+  () => call('kimi_batch_submit', { model: 'kimi k3', requests: [{ prompt: 'x' }] }),
+  /model/,
+)
+
+// 1d. The documented K3 ceiling is enforced, not merely documented.
+await call('kimi_batch_submit', {
+  requests: [{ prompt: '提问 E' }],
+  max_completion_tokens: 5_000_000,
+})
+assert.match(uploadedText, /"max_completion_tokens":1048576/)
 
 // 2. JSONL input path is normalized: model forced, forbidden keys dropped.
 const jsonlPath = path.join(workspace, 'input.jsonl')
@@ -178,6 +220,12 @@ assert.equal(fromFile.total, 1)
 assert.match(uploadedText, /"model":"kimi-k3\.1-pro"/)
 assert.doesNotMatch(uploadedText, /kimi-k2\.6/)
 assert.doesNotMatch(uploadedText, /temperature/)
+
+// 2b. The chosen model also rewrites a caller-supplied JSONL file.
+const fromFileModel = await call('kimi_batch_submit', { jsonl: 'input.jsonl', model: 'kimi-k3' })
+assert.equal(fromFileModel.model, 'kimi-k3')
+assert.match(uploadedText, /"model":"kimi-k3"/)
+assert.doesNotMatch(uploadedText, /kimi-k2\.6/)
 
 // 3. Status by id and as a list.
 const one = await call('kimi_batch_status', { batchId: 'batch-1' })
@@ -199,7 +247,10 @@ assert.equal(fetched.failed, 1)
 assert.equal(fetched.errorFile, '')
 assert.equal(fetched.preview[0].customId, 'a')
 assert.equal(await fs.readFile(fetched.outputFile, 'utf8'), OUTPUT)
-assert.ok(fetched.outputFile.startsWith(path.join(workspace, 'kimi-batch', 'batch-1')))
+assert.ok(
+  fetched.outputFile.startsWith(path.join(workspace, '.dsh', 'kimi-batch', 'batch-1')),
+  'results land under .dsh/kimi-batch/<batchId>',
+)
 
 // 5. Cancel reports the status the API returned.
 const cancelled = await call('kimi_batch_cancel', { batchId: 'batch-1' })

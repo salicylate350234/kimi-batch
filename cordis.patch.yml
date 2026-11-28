@@ -1,9 +1,12 @@
 # Loader patch for dsh-kimi-batch: inserts the Host plugin row this bundle adds.
 # `apiKeyEnv` names a credential reference resolved through the harness credential
 # seam (falling back to the process environment); the key value never enters this file.
+# `allowedHosts` extends the panel's same-origin policy: add a hostname here when a
+# reverse proxy or tunnel reaches this Web GUI under a name other than its loopback one.
 - insert:
     - id: kimi-batch
       name: dsh-kimi-batch
       config:
         apiKeyEnv: MOONSHOT_API_KEY
         baseURL: https://api.moonshot.cn/v1
+        allowedHosts: []

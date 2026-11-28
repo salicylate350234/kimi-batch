@@ -3,7 +3,7 @@
  * own tool bodies. Reads MOONSHOT_API_KEY from the harness credential file,
  * preflights GET /models, then submits, polls, and fetches a 2-request batch.
  *
- * Run from the workspace: node kimi-batch/scripts/live-test.mjs
+ * Run from the workspace: node dev/live-test.mjs
  */
 
 import { apply } from '../index.js'

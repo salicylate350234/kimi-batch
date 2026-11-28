@@ -1,6 +1,6 @@
 /**
  * Offline self-test for the pure batch shaping logic.
- * Run with: node scripts/selftest.mjs
+ * Run with: node dev/selftest.mjs
  */
 
 import assert from 'node:assert/strict'

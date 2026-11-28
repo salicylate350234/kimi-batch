@@ -2,7 +2,7 @@
  * Re-submit the input of an existing Kimi batch job: same JSONL, but
  * reasoning_effort=max and no output-token cap.
  *
- * Usage: node kimi-batch/scripts/resubmit.mjs <sourceBatchId>
+ * Usage: node dev/resubmit.mjs <sourceBatchId>
  */
 
 import fs from 'node:fs/promises'
@@ -95,5 +95,6 @@ if (!created.ok) {
   process.exit(1)
 }
 const job = await created.json()
-await fs.writeFile('kimi-batch/last-resubmit.json', JSON.stringify({ source: sourceBatchId, batch: job.id, inputFileId }, null, 2))
+await fs.mkdir(path.join('.dsh', 'kimi-batch'), { recursive: true })
+await fs.writeFile(path.join('.dsh', 'kimi-batch', 'last-resubmit.json'), JSON.stringify({ source: sourceBatchId, batch: job.id, inputFileId }, null, 2))
 console.log(JSON.stringify({ newBatchId: job.id, status: job.status, inputFileId: uploaded.id, total: lines.length }, null, 2))
